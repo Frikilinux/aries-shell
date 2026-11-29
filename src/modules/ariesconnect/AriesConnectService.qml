@@ -42,7 +42,7 @@ Singleton {
     //   { deviceId, path, name, type, paired, connected, request, unpairing,
     //     pingEnabled, clipboardEnabled, plugins, batteryLevel,
     //     lastBatteryLevel, charging, signalType, signalLevel, lastSignalType,
-    //     lastSignalLevel }
+    //     lastSignalLevel, sftpEnabled, sftpMounted, sftpMountPoint }
     // `path` = the object path announced by the daemon ("" while a pairing
     // request arrives for a device whose object is not registered yet),
     // `request` = a pairing request is pending (backend gives it 30 s),
@@ -65,7 +65,10 @@ Singleton {
     // (`-1` when unknown). Both are cleared when the plugin is disabled, the
     // device is unpaired or offline; `lastSignalType`/`lastSignalLevel` keep
     // the last report locally so the popup can dim it instead of hiding the
-    // indicator (the phone only re-pushes on change).
+    // indicator (the phone only re-pushes on change),
+    // `sftpEnabled` = `Plugins["kdeconnect.sftp"]`; `sftpMounted`/`sftpMountPoint`
+    // mirror `SftpIsMounted`/`SftpMountPoint` (the daemon owns the sshfs mount
+    // and clears it on disconnect, unpair, plugin off and shutdown).
     property var devices: []
 
     // A `GetManagedObjects()` call succeeded: the daemon is up on the bus.
@@ -130,6 +133,16 @@ Singleton {
     // Incoming share progress from `ShareProgress(ttuu)`, or null:
     //   { deviceId, bytes, totalBytes, files, totalFiles, done }
     property var incomingShare: null
+
+    // SFTP (kdeconnect.sftp): the daemon asks the phone for its ephemeral
+    // server and mounts it with sshfs. `MountSftp` answers with the local
+    // path and also emits `SftpMounted(path)`, so the file manager is opened
+    // once per mount (the path + a short window dedupe the two). `sftpBusy`
+    // covers the whole call: the daemon waits up to 20 s for the phone.
+    property bool sftpBusy: false
+    property string sftpPendingDevice: ""
+    property string sftpOpenedPath: ""
+    property real sftpOpenedAt: 0
 
     // The phone shared text / a URL / a finished file (popup + toast).
     signal fileReceived(string deviceId, string name, string path)
@@ -285,7 +298,10 @@ Singleton {
             "plugins": {},
             "batteryLevel": -1,
             "lastBatteryLevel": -1,
-            "charging": false
+            "charging": false,
+            "sftpEnabled": false,
+            "sftpMounted": false,
+            "sftpMountPoint": ""
         } : Object.assign({}, list[index])
         Object.assign(dev, fields)
         if (name !== undefined && name !== "")
@@ -432,6 +448,78 @@ Singleton {
         findMyPhoneProcess.deviceId = deviceId
         findMyPhoneProcess.command = ["busctl", "--user", "call", root.busName, dev.path, root.deviceIface, "FindMyPhone"]
         findMyPhoneProcess.running = true
+    }
+
+    // ---- SFTP --------------------------------------------------------------
+
+    // `MountSftp` asks the phone for its ephemeral SFTP server and mounts it
+    // with sshfs (the daemon waits up to 20 s). One call at a time: a second
+    // click anywhere is ignored while `sftpBusy` (the call blocks that long,
+    // so the single `busctl` process must not be clobbered).
+    function mountSftp(deviceId) {
+        const dev = root.deviceById(deviceId)
+        if (dev === null || dev.path === "" || root.sftpBusy)
+            return
+        root.actionError = null
+        root.sftpBusy = true
+        root.sftpPendingDevice = deviceId
+        sftpMountProcess.deviceId = deviceId
+        sftpMountProcess.command = ["busctl", "--user", "--json=short", "call", root.busName, dev.path, root.deviceIface, "MountSftp"]
+        sftpMountProcess.running = true
+        sftpTimeout.restart()
+    }
+
+    // `UnmountSftp` is idempotent; the daemon also unmounts on disconnect,
+    // unpair, plugin off and shutdown.
+    function unmountSftp(deviceId) {
+        const dev = root.deviceById(deviceId)
+        if (dev === null || dev.path === "" || root.sftpBusy)
+            return
+        root.actionError = null
+        root.sftpBusy = true
+        root.sftpPendingDevice = deviceId
+        sftpUnmountProcess.deviceId = deviceId
+        sftpUnmountProcess.command = ["busctl", "--user", "call", root.busName, dev.path, root.deviceIface, "UnmountSftp"]
+        sftpUnmountProcess.running = true
+        sftpTimeout.restart()
+    }
+
+    // `MountSftp` reply: `{"type":"s","data":["/run/user/.../sftp/<id>"]}`
+    // (busctl always wraps the out arguments in a list).
+    function parseMountPoint(text) {
+        const raw = String(text || "").trim()
+        if (raw === "")
+            return ""
+        try {
+            const reply = JSON.parse(raw)
+            const data = reply !== null && typeof reply === "object" ? reply.data : null
+            if (Array.isArray(data) && typeof data[0] === "string")
+                return data[0]
+            if (typeof data === "string")
+                return data
+        } catch (e) {
+            // Fall through to the plain busctl rendering.
+        }
+        const match = /^s\s+"(.*)"$/.exec(raw)
+        return match !== null ? match[1] : ""
+    }
+
+    // Open the mount point with the desktop handler. Both the method reply and
+    // `SftpMounted` carry it; only the first one within `10 s` opens a window.
+    function openSftpMount(path) {
+        const mountPoint = String(path || "").trim()
+        if (mountPoint === "")
+            return
+        if (mountPoint === root.sftpOpenedPath && (Date.now() - root.sftpOpenedAt) < 10000)
+            return
+        root.sftpOpenedPath = mountPoint
+        root.sftpOpenedAt = Date.now()
+        Quickshell.execDetached(["xdg-open", mountPoint])
+    }
+
+    function clearSftpBusy() {
+        root.sftpBusy = false
+        root.sftpPendingDevice = ""
     }
 
     // ---- Share -------------------------------------------------------------
@@ -772,6 +860,11 @@ Singleton {
             "id": "kdeconnect.share.request",
             "label": "Share",
             "icon": "\ue099" // share
+        },
+        {
+            "id": "kdeconnect.sftp",
+            "label": "SFTP",
+            "icon": "\ue09a" // folder
         }
     ]
 
@@ -835,6 +928,9 @@ Singleton {
             "clipboardEnabled": root.pluginEnabled(props, "kdeconnect.clipboard"),
             "findMyPhoneEnabled": root.pluginEnabled(props, "kdeconnect.findmyphone.request"),
             "shareEnabled": root.pluginEnabled(props, "kdeconnect.share.request"),
+            "sftpEnabled": root.pluginEnabled(props, "kdeconnect.sftp"),
+            "sftpMounted": root.propValue(props, "SftpIsMounted") === true,
+            "sftpMountPoint": String(root.propValue(props, "SftpMountPoint") || ""),
             "downloadDir": String(root.propValue(props, "DownloadDir") || ""),
             "plugins": root.pluginsOf(props),
             "batteryLevel": current,
@@ -1115,6 +1211,11 @@ Singleton {
         root.notificationsEpoch = root.notificationsEpoch + 1
         requestTimeout.stop()
         unpairTimeout.stop()
+        sftpTimeout.stop()
+        sftpMountProcess.running = false
+        sftpUnmountProcess.running = false
+        root.clearSftpBusy()
+        root.sftpOpenedPath = ""
         if (newOwner === "") {
             root.available = false
             root.devicesDirty = false
@@ -1274,6 +1375,8 @@ Singleton {
                 fields.signalLevel = -1
                 fields.lastSignalType = ""
                 fields.lastSignalLevel = -1
+                fields.sftpMounted = false
+                fields.sftpMountPoint = ""
                 if (root.actionError !== null && root.actionError.deviceId === dev.deviceId)
                     root.actionError = null
             }
@@ -1287,12 +1390,25 @@ Singleton {
             fields.clipboardEnabled = root.pluginEnabled(changed, "kdeconnect.clipboard")
             fields.findMyPhoneEnabled = root.pluginEnabled(changed, "kdeconnect.findmyphone.request")
             fields.shareEnabled = root.pluginEnabled(changed, "kdeconnect.share.request")
+            fields.sftpEnabled = root.pluginEnabled(changed, "kdeconnect.sftp")
             // Full map for the settings window: the switch that triggered
             // `SetPluginEnabled` updates from this change, never optimistically.
             fields.plugins = root.pluginsOf(changed)
             // Notifications may have been dropped (plugin disabled).
             root.notificationsEpoch = root.notificationsEpoch + 1
             root.refreshNotifications()
+        }
+        // SFTP mount state. The daemon clears both when it unmounts (request
+        // failed, phone disconnected, unpair, plugin off, shutdown).
+        if ("SftpMountPoint" in changed)
+            fields.sftpMountPoint = String(root.propValue(changed, "SftpMountPoint") || "")
+        if ("SftpIsMounted" in changed) {
+            const mounted = root.propValue(changed, "SftpIsMounted") === true
+            fields.sftpMounted = mounted
+            if (!mounted) {
+                fields.sftpMountPoint = ""
+                root.sftpOpenedPath = ""
+            }
         }
         root.patch(dev.deviceId, fields)
     }
@@ -1336,6 +1452,35 @@ Singleton {
         case "ShareProgress":
             root.handleShareProgress(dev, data)
             break
+        case "SftpMounted":
+            {
+                const mountPoint = data.length > 0 ? String(data[0]) : ""
+                root.clearSftpBusy()
+                root.patch(dev.deviceId, {
+                    "sftpMounted": true,
+                    "sftpMountPoint": mountPoint
+                })
+                root.openSftpMount(mountPoint)
+                break
+            }
+        case "SftpUnmounted":
+            root.clearSftpBusy()
+            root.sftpOpenedPath = ""
+            root.patch(dev.deviceId, {
+                "sftpMounted": false,
+                "sftpMountPoint": ""
+            })
+            break
+        case "SftpError":
+            {
+                root.clearSftpBusy()
+                const text = data.length > 0 ? String(data[0]) : ""
+                root.actionError = {
+                    "deviceId": dev.deviceId,
+                    "text": text !== "" ? text : "SFTP request failed"
+                }
+                break
+            }
         }
     }
 
@@ -1599,6 +1744,92 @@ Singleton {
                 "deviceId": findMyPhoneProcess.deviceId,
                 "text": text !== "" ? text : "Find my phone failed"
             }
+        }
+    }
+
+    // `MountSftp` blocks up to ~20 s (10 s for the phone's answer, 10 s for
+    // the mount). A distinct Process keeps it from clobbering the share/ping
+    // calls; `sftpBusy` serializes mount/unmount.
+    Process {
+        id: sftpMountProcess
+        property string deviceId: ""
+
+        stdout: StdioCollector {
+            id: sftpMountOut
+        }
+
+        stderr: StdioCollector {
+            id: sftpMountStderr
+        }
+
+        onExited: function (exitCode) {
+            sftpTimeout.stop()
+            root.clearSftpBusy()
+            if (exitCode !== 0) {
+                const text = root.callErrorText(sftpMountStderr.text)
+                root.actionError = {
+                    "deviceId": sftpMountProcess.deviceId,
+                    "text": text !== "" ? text : "Could not mount the phone's files"
+                }
+                return
+            }
+            // The daemon also emits `SftpMounted`; patching here keeps the
+            // button right even if the signal is coalesced, and the open call
+            // is deduped against it. A reply arriving after a daemon restart
+            // must not resurrect the device (patch would append it).
+            const mountPoint = root.parseMountPoint(sftpMountOut.text)
+            if (mountPoint !== "" && root.deviceById(sftpMountProcess.deviceId) !== null) {
+                root.patch(sftpMountProcess.deviceId, {
+                    "sftpMounted": true,
+                    "sftpMountPoint": mountPoint
+                })
+                root.openSftpMount(mountPoint)
+            }
+        }
+    }
+
+    Process {
+        id: sftpUnmountProcess
+        property string deviceId: ""
+
+        stderr: StdioCollector {
+            id: sftpUnmountStderr
+        }
+
+        onExited: function (exitCode) {
+            sftpTimeout.stop()
+            root.clearSftpBusy()
+            if (exitCode === 0) {
+                root.sftpOpenedPath = ""
+                if (root.deviceById(sftpUnmountProcess.deviceId) !== null) {
+                    root.patch(sftpUnmountProcess.deviceId, {
+                        "sftpMounted": false,
+                        "sftpMountPoint": ""
+                    })
+                }
+                return
+            }
+            const text = root.callErrorText(sftpUnmountStderr.text)
+            root.actionError = {
+                "deviceId": sftpUnmountProcess.deviceId,
+                "text": text !== "" ? text : "Could not unmount the phone's files"
+            }
+        }
+    }
+
+    // Backstop for a busctl call that never exits (the daemon already caps the
+    // request); the SFTP buttons stay disabled until one of the two resolves.
+    Timer {
+        id: sftpTimeout
+        interval: 30000
+
+        onTriggered: {
+            console.warn("ariesconnect: SFTP call timed out")
+            root.actionError = {
+                "deviceId": root.sftpPendingDevice,
+                "text": "The phone did not answer the SFTP request"
+            }
+            root.clearSftpBusy()
         }
     }
 

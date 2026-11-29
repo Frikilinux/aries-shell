@@ -286,6 +286,11 @@ BarPopup {
         readonly property bool findMyPhoneReady: deviceCard.connected && deviceCard.findMyPhoneEnabled
         readonly property bool shareEnabled: modelData.shareEnabled === true
         readonly property bool shareReady: deviceCard.connected && deviceCard.shareEnabled
+        readonly property bool sftpEnabled: modelData.sftpEnabled === true
+        readonly property bool sftpMounted: modelData.sftpMounted === true
+        // Unmount stays available while mounted even if the link just dropped
+        // (the daemon unmounts on disconnect anyway, so it is idempotent).
+        readonly property bool sftpReady: deviceCard.sftpMounted || (deviceCard.connected && deviceCard.sftpEnabled)
         readonly property bool clipboardEnabled: modelData.clipboardEnabled === true
         readonly property bool clipboardReady: deviceCard.connected && deviceCard.clipboardEnabled
         readonly property string actionErrorText: AriesConnectService.actionError !== null && AriesConnectService.actionError.deviceId === deviceCard.modelData.deviceId ? AriesConnectService.actionError.text : ""
@@ -441,26 +446,25 @@ BarPopup {
                     }
                 }
 
-                // Notification count (left) + quick actions (right).
+                // Notification count.
+                Text {
+                    width: parent.width
+                    text: popup.notificationLabel(popup.notificationCountOf(deviceCard.modelData.deviceId))
+                    color: Theme.fgColorMuted
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSize - 4
+                    elide: Text.ElideRight
+                }
+
+                // Quick actions, on their own line below the count, centered
+                // in the card (and vertically centered in that line).
                 Item {
                     width: parent.width
                     height: actionsRow.implicitHeight
 
-                    Text {
-                        anchors.left: parent.left
-                        anchors.right: actionsRow.left
-                        anchors.rightMargin: 8
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: popup.notificationLabel(popup.notificationCountOf(deviceCard.modelData.deviceId))
-                        color: Theme.fgColorMuted
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSize - 4
-                        elide: Text.ElideRight
-                    }
-
                     Row {
                         id: actionsRow
-                        anchors.right: parent.right
+                        anchors.horizontalCenter: parent.horizontalCenter
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 4
 
@@ -491,6 +495,24 @@ BarPopup {
                                 AriesConnectService.pickFiles(function (paths) {
                                     AriesConnectService.sendFiles(deviceId, paths)
                                 })
+                            }
+                        }
+
+                        // SFTP: mount the phone's filesystem and open it with
+                        // xdg-open; accent fill while mounted, a click then
+                        // unmounts. Disabled during a mount/unmount call
+                        // (MountSftp waits up to 20 s for the phone).
+                        QuickAction {
+                            glyph: "\ue09a" // folder
+                            enabled: !AriesConnectService.sftpBusy && deviceCard.sftpReady
+                            background: deviceCard.sftpMounted ? Theme.accentColor : Theme.bgColor
+                            hoverBackground: deviceCard.sftpMounted ? Qt.lighter(Theme.accentColor, 1.15) : Qt.lighter(Theme.bgColorHover, 1.15)
+                            foreground: deviceCard.sftpMounted ? Theme.fgColorEmphasis : Theme.fgColor
+                            onClicked: {
+                                if (deviceCard.sftpMounted)
+                                    AriesConnectService.unmountSftp(deviceCard.modelData.deviceId)
+                                else
+                                    AriesConnectService.mountSftp(deviceCard.modelData.deviceId)
                             }
                         }
 

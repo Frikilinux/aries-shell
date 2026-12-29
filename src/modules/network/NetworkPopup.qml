@@ -952,6 +952,24 @@ BarPopup {
                             elide: Text.ElideRight
                         }
                     }
+
+                    // Live down/up traffic, only while this interface is connected.
+                    Item {
+                        visible: section.connected
+                        width: parent.width
+                        height: visible ? traffic.implicitHeight + 16 : 0
+
+                        TrafficGraph {
+                            id: traffic
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.leftMargin: 8
+                            anchors.rightMargin: 8
+                            anchors.topMargin: 8
+                            samples: NetworkTraffic.historyFor(section.modelData.name)
+                        }
+                    }
                 }
             }
 

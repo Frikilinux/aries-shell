@@ -239,12 +239,56 @@ BarPopup {
             width: Math.round((popup.contentWidth - chartsRow.spacing) / 2)
             spacing: 4
 
-            Text {
-                text: "PER CORE"
-                color: Theme.fgColorMuted
-                font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSize - 5
-                font.letterSpacing: 1.5
+            Item {
+                width: parent.width
+                height: coreHeader.implicitHeight
+
+                Text {
+                    id: coreHeader
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "PER CORE"
+                    color: Theme.fgColorMuted
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSize - 5
+                    font.letterSpacing: 1.5
+                }
+
+                // Legend, only on hybrid CPUs (P cores accent, E cores green).
+                Row {
+                    visible: SysInfoService.hybrid
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 4
+
+                    Text {
+                        text: "\u25cf"
+                        color: Theme.accentColor
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSize - 7
+                    }
+
+                    Text {
+                        text: "P " + SysInfoService.pThreads + "T"
+                        color: Theme.fgColorMuted
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSize - 5
+                    }
+
+                    Text {
+                        text: "\u25cf"
+                        color: Theme.offPeakColor
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSize - 7
+                    }
+
+                    Text {
+                        text: "E " + SysInfoService.eThreads + "T"
+                        color: Theme.fgColorMuted
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSize - 5
+                    }
+                }
             }
 
             Rectangle {
@@ -262,6 +306,43 @@ BarPopup {
                     id: coreBars
                     readonly property int coreCount: Math.max(1, SysInfoService.coreUsage.length)
                     readonly property int gap: 2
+                    readonly property bool hybrid: SysInfoService.hybrid
+                    readonly property var kinds: SysInfoService.coreKinds
+                    readonly property var siblings: SysInfoService.coreSiblings
+                    readonly property int totalGap: {
+                        let total = 0
+                        for (let i = 1; i < coreCount; i++)
+                            total += gapBefore(i)
+                        return total
+                    }
+
+                    function kindAt(i) {
+                        return i < kinds.length ? kinds[i] : ""
+                    }
+
+                    // 1 px between SMT siblings, 3 px between physical cores,
+                    // 6 px between the P and E clusters.
+                    function gapBefore(i) {
+                        if (i <= 0)
+                            return 0
+                        if (!hybrid)
+                            return gap
+                        const kind = kindAt(i)
+                        if (kind !== kindAt(i - 1))
+                            return 6
+                        const sib = i < siblings.length ? siblings[i] : ""
+                        const prevSib = i - 1 < siblings.length ? siblings[i - 1] : ""
+                        if (sib !== "" && sib === prevSib)
+                            return 1
+                        return 3
+                    }
+
+                    function offsetOf(i) {
+                        let offset = 0
+                        for (let k = 1; k <= i; k++)
+                            offset += gapBefore(k)
+                        return offset
+                    }
 
                     anchors.left: parent.left
                     anchors.right: parent.right
@@ -280,12 +361,15 @@ BarPopup {
 
                             // Computed here (like `height`): a barWidth property on
                             // coreBars gets its binding dropped as a loop -> 0.
-                            width: Math.max(2, Math.floor((coreBars.width - coreBars.gap * (coreBars.coreCount - 1)) / coreBars.coreCount))
+                            width: Math.max(2, Math.floor((coreBars.width - coreBars.totalGap) / coreBars.coreCount))
                             height: Math.max(2, Math.round(coreBars.height * modelData / 100))
-                            x: Math.round((coreBars.width - (coreBars.coreCount * width + coreBars.gap * (coreBars.coreCount - 1))) / 2) + index * (width + coreBars.gap)
+                            x: Math.round((coreBars.width - (coreBars.coreCount * width + coreBars.totalGap)) / 2) + index * width + coreBars.offsetOf(index)
                             anchors.bottom: coreBars.bottom
                             radius: 1
-                            color: Qt.rgba(Theme.accentColor.r, Theme.accentColor.g, Theme.accentColor.b, 0.5 + 0.5 * modelData / 100)
+                            color: {
+                                const c = coreBars.hybrid && coreBars.kindAt(index) === "E" ? Theme.offPeakColor : Theme.accentColor
+                                return Qt.rgba(c.r, c.g, c.b, 0.5 + 0.5 * modelData / 100)
+                            }
                         }
                     }
                 }

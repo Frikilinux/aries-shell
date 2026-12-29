@@ -36,6 +36,15 @@ Singleton {
     property int coresPhysical: 0
     property real maxFreqMHz: 0
     property real baseFreqMHz: 0
+    // Hybrid CPUs (Intel P/E, ARM big.LITTLE): kind per logical cpu index
+    // ("P"/"E"/""), physical-core key for sibling grouping, and the counts.
+    property var coreKinds: []
+    property var coreSiblings: []
+    property int pCores: 0
+    property int pThreads: 0
+    property int eCores: 0
+    property int eThreads: 0
+    readonly property bool hybrid: root.pThreads > 0 && root.eThreads > 0
 
     // --- live readings -----------------------------------------------
     property real temperature: -1      // deg C; -1 = no sensor found
@@ -84,6 +93,8 @@ Singleton {
     function formatCores() {
         if (root.coresLogical <= 0)
             return "\u2014"
+        if (root.hybrid)
+            return root.pCores + " P (" + root.pThreads + "T) \u00b7 " + root.eCores + " E (" + root.eThreads + "T)"
         if (root.coresPhysical > 0 && root.coresPhysical !== root.coresLogical)
             return root.coresPhysical + " physical \u00b7 " + root.coresLogical + " threads"
         return root.coresLogical + " threads"
@@ -105,6 +116,7 @@ Singleton {
     function handleOutput(text) {
         const lines = String(text).split("\n")
         const statLines = []
+        const topology = []
         let inStat = false
         for (let i = 0; i < lines.length; i++) {
             const line = lines[i]
@@ -172,6 +184,22 @@ Singleton {
                     root.coresPhysical = isNaN(cp) || cp <= 0 ? root.coresLogical : cp
                     break
                 }
+            case "H":
+                {
+                    const idx = parseInt(p[1], 10)
+                    if (isNaN(idx) || idx < 0)
+                        break
+                    const cap = parseInt(p[2], 10)
+                    const mf = parseInt(p[3], 10)
+                    topology.push({
+                        "index": idx,
+                        "capacity": isNaN(cap) || cap <= 0 ? 0 : cap,
+                        "maxFreq": isNaN(mf) || mf <= 0 ? 0 : mf,
+                        "siblings": p[4] === undefined ? "" : p[4],
+                        "coreId": p[5] === undefined ? "" : p[5]
+                    })
+                    break
+                }
             case "R":
                 {
                     const r = parseInt(p[1], 10)
@@ -180,7 +208,98 @@ Singleton {
                 }
             }
         }
+        if (topology.length > 0)
+            root.applyTopology(topology)
         root.applyStat(statLines)
+    }
+
+    // Hybrid classification from the per-cpu sysfs topology: prefer
+    // cpu_capacity (ARM big.LITTLE) when it has several levels, otherwise the
+    // per-core cpuinfo_max_freq (Intel P/E: 4.7 vs 3.5 GHz). A single level
+    // means a homogeneous CPU and clears the split.
+    function applyTopology(rows) {
+        const cap = []
+        const frq = []
+        let maxIndex = 0
+        for (let i = 0; i < rows.length; i++) {
+            const r = rows[i]
+            if (r.index > maxIndex)
+                maxIndex = r.index
+            cap.push(r.capacity)
+            frq.push(r.maxFreq)
+        }
+        function levels(arr) {
+            const seen = {}
+            for (let i = 0; i < arr.length; i++) {
+                if (arr[i] > 0)
+                    seen[arr[i]] = true
+            }
+            return Object.keys(seen).map(Number).sort(function (a, b) {
+                return b - a
+            })
+        }
+        const capLevels = levels(cap)
+        const frqLevels = levels(frq)
+        const hasSplit = capLevels.length > 1 || frqLevels.length > 1
+        if (!hasSplit) {
+            if (root.coreKinds.length > 0 || root.coreSiblings.length > 0) {
+                root.coreKinds = []
+                root.coreSiblings = []
+                root.pCores = 0
+                root.pThreads = 0
+                root.eCores = 0
+                root.eThreads = 0
+            }
+            return
+        }
+        const metric = capLevels.length > 1 ? cap : frq
+        const top = metric === cap ? capLevels[0] : frqLevels[0]
+        const kinds = []
+        const siblings = []
+        for (let i = 0; i <= maxIndex; i++) {
+            kinds.push("")
+            siblings.push("")
+        }
+        let pThreads = 0
+        let eThreads = 0
+        const pSet = {}
+        const eSet = {}
+        for (let i = 0; i < rows.length; i++) {
+            const r = rows[i]
+            const value = metric === cap ? r.capacity : r.maxFreq
+            if (value <= 0)
+                continue
+            const kind = value === top ? "P" : "E"
+            const key = r.siblings !== "" ? r.siblings : (r.coreId !== "" ? "c" + r.coreId : "i" + r.index)
+            kinds[r.index] = kind
+            siblings[r.index] = key
+            if (kind === "P") {
+                pThreads++
+                pSet[key] = true
+            } else {
+                eThreads++
+                eSet[key] = true
+            }
+        }
+        const pCores = Object.keys(pSet).length
+        const eCores = Object.keys(eSet).length
+        if (pCores === 0 || eCores === 0) {
+            root.coreKinds = []
+            root.coreSiblings = []
+            root.pCores = 0
+            root.pThreads = 0
+            root.eCores = 0
+            root.eThreads = 0
+            return
+        }
+        if (kinds.join(",") !== root.coreKinds.join(","))
+            root.coreKinds = kinds
+        if (siblings.join(",") !== root.coreSiblings.join(","))
+            root.coreSiblings = siblings
+        root.pCores = pCores
+        root.pThreads = pThreads
+        root.eCores = eCores
+        root.eThreads = eThreads
     }
 
     // Usage from two consecutive /proc/stat samples: total and per core.
@@ -258,7 +377,7 @@ Singleton {
     // ------------------------------------------------------------------
     // The sample: key/value lines, then `S` and the /proc/stat cpu lines
     // ------------------------------------------------------------------
-    readonly property string script: "t=\"\"; " + "for l in /sys/class/hwmon/hwmon*/temp*_label; do " + "[ -r \"$l\" ] || continue; " + "case \"$(cat \"$l\" 2>/dev/null)\" in " + "\"Package id 0\"|Tctl|Tdie) v=$(cat \"${l%_label}_input\" 2>/dev/null); " + "case \"$v\" in ''|*[!0-9]*) ;; *) t=$v; break;; esac;; " + "esac; " + "done; " + "if [ -z \"$t\" ]; then " + "for z in /sys/class/thermal/thermal_zone*; do " + "[ -r \"$z/temp\" ] || continue; " + "case \"$(cat \"$z/type\" 2>/dev/null)\" in " + "x86_pkg_temp|*CPU*|*cpu*) v=$(cat \"$z/temp\" 2>/dev/null); " + "case \"$v\" in ''|*[!0-9]*) ;; *) t=$v; break;; esac;; " + "esac; " + "done; " + "fi; " + "[ -n \"$t\" ] || t=-1; " + "printf 'T\t%s\n' \"$t\"; " + "fs=0; fn=0; fmin=0; fmax=0; " + "for c in /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq; do " + "[ -r \"$c\" ] || continue; " + "v=$(cat \"$c\" 2>/dev/null); " + "case \"$v\" in ''|*[!0-9]*) continue;; esac; " + "if [ \"$fn\" -eq 0 ]; then fmin=$v; fmax=$v; fi; " + "[ \"$v\" -lt \"$fmin\" ] && fmin=$v; " + "[ \"$v\" -gt \"$fmax\" ] && fmax=$v; " + "fs=$((fs+v)); fn=$((fn+1)); " + "done; " + "printf 'F\t%s\t%s\t%s\t%s\n' \"$fs\" \"$fn\" \"$fmin\" \"$fmax\"; " + "printf 'X\t%s\t%s\n' \"$(cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq 2>/dev/null)\" " + "\"$(cat /sys/devices/system/cpu/cpu0/cpufreq/base_frequency 2>/dev/null)\"; " + "printf 'G\t%s\n' \"$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)\"; " + "printf 'E\t%s\n' \"$(cat /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference 2>/dev/null)\"; " + "set -- $(cat /proc/loadavg); " + "printf 'L\t%s\t%s\t%s\n' \"$1\" \"$2\" \"$3\"; " + "m=$(awk -F: '/model name/{sub(/^[ \\t]+/,\"\",$2); print $2; exit}' /proc/cpuinfo); " + "[ -n \"$m\" ] || m=$(awk -F: '/^Model|^Hardware/{sub(/^[ \\t]+/,\"\",$2); print $2; exit}' /proc/cpuinfo); " + "cl=$(grep -c '^processor' /proc/cpuinfo); " + "cp=$(awk -F: '/physical id/{gsub(/[ \\t]/,\"\",$2); s=$2} " + "/core id/{gsub(/[ \\t]/,\"\",$2); print s\":\"$2}' /proc/cpuinfo | sort -u | wc -l); " + "cl=$((cl+0)); cp=$((cp+0)); " + "printf 'M\t%s\n' \"$m\"; " + "printf 'C\t%s\t%s\n' \"$cl\" \"$cp\"; " + "fr=-1; ffound=0; " + "for f in /sys/class/hwmon/hwmon*/fan*_input; do " + "[ -r \"$f\" ] || continue; " + "v=$(cat \"$f\" 2>/dev/null); " + "case \"$v\" in ''|*[!0-9]*) continue;; esac; " + "if [ \"$ffound\" -eq 0 ] || [ \"$v\" -gt \"$fr\" ]; then fr=$v; fi; " + "ffound=1; " + "done; " + "[ \"$ffound\" -eq 1 ] || fr=-1; " + "printf 'R\t%s\n' \"$fr\"; " + "printf 'S\n'; " + "grep '^cpu' /proc/stat"
+    readonly property string script: "t=\"\"; " + "for l in /sys/class/hwmon/hwmon*/temp*_label; do " + "[ -r \"$l\" ] || continue; " + "case \"$(cat \"$l\" 2>/dev/null)\" in " + "\"Package id 0\"|Tctl|Tdie) v=$(cat \"${l%_label}_input\" 2>/dev/null); " + "case \"$v\" in ''|*[!0-9]*) ;; *) t=$v; break;; esac;; " + "esac; " + "done; " + "if [ -z \"$t\" ]; then " + "for z in /sys/class/thermal/thermal_zone*; do " + "[ -r \"$z/temp\" ] || continue; " + "case \"$(cat \"$z/type\" 2>/dev/null)\" in " + "x86_pkg_temp|*CPU*|*cpu*) v=$(cat \"$z/temp\" 2>/dev/null); " + "case \"$v\" in ''|*[!0-9]*) ;; *) t=$v; break;; esac;; " + "esac; " + "done; " + "fi; " + "[ -n \"$t\" ] || t=-1; " + "printf 'T\t%s\n' \"$t\"; " + "fs=0; fn=0; fmin=0; fmax=0; " + "for c in /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq; do " + "[ -r \"$c\" ] || continue; " + "v=$(cat \"$c\" 2>/dev/null); " + "case \"$v\" in ''|*[!0-9]*) continue;; esac; " + "if [ \"$fn\" -eq 0 ]; then fmin=$v; fmax=$v; fi; " + "[ \"$v\" -lt \"$fmin\" ] && fmin=$v; " + "[ \"$v\" -gt \"$fmax\" ] && fmax=$v; " + "fs=$((fs+v)); fn=$((fn+1)); " + "done; " + "printf 'F\t%s\t%s\t%s\t%s\n' \"$fs\" \"$fn\" \"$fmin\" \"$fmax\"; " + "printf 'X\t%s\t%s\n' \"$(cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq 2>/dev/null)\" " + "\"$(cat /sys/devices/system/cpu/cpu0/cpufreq/base_frequency 2>/dev/null)\"; " + "printf 'G\t%s\n' \"$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)\"; " + "printf 'E\t%s\n' \"$(cat /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference 2>/dev/null)\"; " + "set -- $(cat /proc/loadavg); " + "printf 'L\t%s\t%s\t%s\n' \"$1\" \"$2\" \"$3\"; " + "m=$(awk -F: '/model name/{sub(/^[ \\t]+/,\"\",$2); print $2; exit}' /proc/cpuinfo); " + "[ -n \"$m\" ] || m=$(awk -F: '/^Model|^Hardware/{sub(/^[ \\t]+/,\"\",$2); print $2; exit}' /proc/cpuinfo); " + "cl=$(grep -c '^processor' /proc/cpuinfo); " + "cp=$(awk -F: '/physical id/{gsub(/[ \\t]/,\"\",$2); s=$2} " + "/core id/{gsub(/[ \\t]/,\"\",$2); print s\":\"$2}' /proc/cpuinfo | sort -u | wc -l); " + "cl=$((cl+0)); cp=$((cp+0)); " + "printf 'M\t%s\n' \"$m\"; " + "printf 'C\t%s\t%s\n' \"$cl\" \"$cp\"; " + "for d in /sys/devices/system/cpu/cpu[0-9]*; do " + "n=${d##*cpu}; " + "cap=$(cat \"$d/cpu_capacity\" 2>/dev/null); " + "mf=$(cat \"$d/cpufreq/cpuinfo_max_freq\" 2>/dev/null); " + "sib=$(cat \"$d/topology/thread_siblings_list\" 2>/dev/null); " + "cid=$(cat \"$d/topology/core_id\" 2>/dev/null); " + "printf 'H\t%s\t%s\t%s\t%s\t%s\n' \"$n\" \"$cap\" \"$mf\" \"$sib\" \"$cid\"; " + "done; " + "fr=-1; ffound=0; " + "for f in /sys/class/hwmon/hwmon*/fan*_input; do " + "[ -r \"$f\" ] || continue; " + "v=$(cat \"$f\" 2>/dev/null); " + "case \"$v\" in ''|*[!0-9]*) continue;; esac; " + "if [ \"$ffound\" -eq 0 ] || [ \"$v\" -gt \"$fr\" ]; then fr=$v; fi; " + "ffound=1; " + "done; " + "[ \"$ffound\" -eq 1 ] || fr=-1; " + "printf 'R\t%s\n' \"$fr\"; " + "printf 'S\n'; " + "grep '^cpu' /proc/stat"
 
     Component.onCompleted: root.poll()
 

@@ -188,8 +188,6 @@ Singleton {
                 },
                 weather: {
                     outputs: ["primary"],
-                    apiKey: "",
-                    apiKeyDaily: "",
                     latitude: "+45.5",
                     longitude: "-122.6",
                     units: "metric"

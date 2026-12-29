@@ -13,17 +13,60 @@ Item {
     property color downloadColor: Theme.offPeakColor
     property color labelColor: Theme.fgColorMuted
     property int chartHeight: 92
-    // Fixed column width so live values never shift the legend as digits change.
-    readonly property real rateWidth: Math.round(Theme.fontSize * 5.2)
 
     readonly property var latest: graph.samples.length > 0 ? graph.samples[graph.samples.length - 1] : null
     readonly property real latestDown: graph.latest ? graph.latest.down : 0
     readonly property real latestUp: graph.latest ? graph.latest.up : 0
+    readonly property string downRate: NetworkTraffic.formatRate(graph.latestDown)
+    readonly property string upRate: NetworkTraffic.formatRate(graph.latestUp)
+    readonly property string downValue: graph.downRate.slice(0, graph.downRate.lastIndexOf(" "))
+    readonly property string downUnit: graph.downRate.slice(graph.downRate.lastIndexOf(" ") + 1)
+    readonly property string upValue: graph.upRate.slice(0, graph.upRate.lastIndexOf(" "))
+    readonly property string upUnit: graph.upRate.slice(graph.upRate.lastIndexOf(" ") + 1)
+
+    // Fixed field widths measured from the widest possible rate; each metric
+    // occupies the same box, so only digits inside the number field change.
+    readonly property real arrowWidth: Math.ceil(arrowSample.implicitWidth)
+    readonly property real numberWidth: Math.ceil(numberSample.implicitWidth)
+    readonly property real unitWidth: Math.ceil(unitSample.implicitWidth)
 
     implicitHeight: headerRow.height + 4 + graph.chartHeight
 
     onDownloadColorChanged: canvas.requestPaint()
     onLabelColorChanged: canvas.requestPaint()
+
+    Text {
+        id: arrowSample
+        visible: false
+        text: "↓"
+        font.family: Theme.fontFamily
+        font.pixelSize: Theme.fontSize - 5
+        font.features: ({
+                "tnum": 1
+            })
+    }
+
+    Text {
+        id: numberSample
+        visible: false
+        text: "1023"
+        font.family: Theme.fontFamily
+        font.pixelSize: Theme.fontSize - 5
+        font.features: ({
+                "tnum": 1
+            })
+    }
+
+    Text {
+        id: unitSample
+        visible: false
+        text: "MiB/s"
+        font.family: Theme.fontFamily
+        font.pixelSize: Theme.fontSize - 5
+        font.features: ({
+                "tnum": 1
+            })
+    }
 
     Item {
         id: headerRow
@@ -45,31 +88,88 @@ Item {
             id: legend
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            spacing: 12
+            // Gap between the two fixed-width metric groups.
+            spacing: 6
 
-            Text {
-                width: graph.rateWidth
-                horizontalAlignment: Text.AlignRight
-                text: "↓ " + NetworkTraffic.formatRate(graph.latestDown)
-                color: Theme.accentColor
-                font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSize - 5
-                font.features: ({
-                        "tnum": 1
-                    })
+            Row {
+                spacing: 3
+
+                Text {
+                    width: graph.arrowWidth
+                    text: "↓"
+                    color: Theme.accentColor
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSize - 5
+                    font.features: ({
+                            "tnum": 1
+                        })
+                }
+
+                Text {
+                    width: graph.numberWidth
+                    horizontalAlignment: Text.AlignRight
+                    text: graph.downValue
+                    color: Theme.accentColor
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSize - 5
+                    font.features: ({
+                            "tnum": 1
+                        })
+                }
+
+                Text {
+                    width: graph.unitWidth
+                    horizontalAlignment: Text.AlignRight
+                    text: graph.downUnit
+                    color: Theme.accentColor
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSize - 5
+                    font.features: ({
+                            "tnum": 1
+                        })
+                }
             }
 
-            Text {
-                width: graph.rateWidth
-                horizontalAlignment: Text.AlignRight
-                text: "↑ " + NetworkTraffic.formatRate(graph.latestUp)
-                color: Theme.fgColor
-                opacity: 0.55
-                font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSize - 5
-                font.features: ({
-                        "tnum": 1
-                    })
+            Row {
+                spacing: 3
+
+                Text {
+                    width: graph.arrowWidth
+                    text: "↑"
+                    color: Theme.fgColor
+                    opacity: 0.55
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSize - 5
+                    font.features: ({
+                            "tnum": 1
+                        })
+                }
+
+                Text {
+                    width: graph.numberWidth
+                    horizontalAlignment: Text.AlignRight
+                    text: graph.upValue
+                    color: Theme.fgColor
+                    opacity: 0.55
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSize - 5
+                    font.features: ({
+                            "tnum": 1
+                        })
+                }
+
+                Text {
+                    width: graph.unitWidth
+                    horizontalAlignment: Text.AlignRight
+                    text: graph.upUnit
+                    color: Theme.fgColor
+                    opacity: 0.55
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSize - 5
+                    font.features: ({
+                            "tnum": 1
+                        })
+                }
             }
         }
     }
@@ -109,7 +209,7 @@ Item {
                 if (w <= 0 || h <= 0)
                     return
                 const s = canvas.samples
-                const padX = 8
+                const padX = 0
                 const padY = 8
                 let peak = 0
                 for (let i = 0; i < s.length; i++) {
@@ -181,7 +281,7 @@ Item {
                     const pillW = Math.ceil(ctx.measureText(text).width) + 8
                     const pillY = Math.round(y - pillH / 2)
                     // ctx.fillStyle = "rgba(0,0,0,0.5)"
-                    ctx.fillStyle = canvas.css(Theme.bgColor, 1)
+                    ctx.fillStyle = canvas.css(Theme.bgColor, 0.70)
                     ctx.fillRect(labelLeft, pillY, pillW, pillH)
                     ctx.fillStyle = canvas.css(graph.labelColor, 0.85)
                     ctx.fillText(text, labelLeft + 4, y)

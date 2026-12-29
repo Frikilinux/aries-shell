@@ -112,26 +112,22 @@ Singleton {
         root.lastSampleAt = now
     }
 
-    // "1.23 MiB/s" / "400 MiB/s" / "0 B/s"
+    // "1.23 MiB/s" / "400 MiB/s" / "0.00 KiB/s" (KiB/s is the floor, never B/s)
     function formatRate(bytesPerSec) {
-        if (!(bytesPerSec > 0))
-            return "0 B/s"
-        const units = ["B/s", "KiB/s", "MiB/s", "GiB/s"]
-        let v = bytesPerSec
+        const units = ["KiB/s", "MiB/s", "GiB/s"]
+        let v = bytesPerSec > 0 ? bytesPerSec / 1024 : 0
         let i = 0
         while (v >= 1024 && i < units.length - 1) {
             v /= 1024
             i++
         }
         let s
-        if (v >= 100)
+        if (v >= 99.95)
             s = v.toFixed(0)
-        else if (v >= 10)
+        else if (v >= 9.995)
             s = v.toFixed(1)
         else
             s = v.toFixed(2)
-        if (s.indexOf(".") >= 0)
-            s = s.replace(/0+$/, "").replace(/\.$/, "")
         return s + " " + units[i]
     }
 
@@ -139,7 +135,7 @@ Singleton {
     function niceScale(value) {
         if (!(value > 0))
             return 1024
-        const units = [1, 1024, 1048576, 1073741824, 1099511627776]
+        const units = [1024, 1048576, 1073741824, 1099511627776]
         const steps = [1, 2, 4, 5, 8, 10, 20, 40, 50, 80, 100, 200, 400, 500, 800, 1000]
         let unit = 0
         while (unit < units.length - 1 && value >= units[unit + 1])

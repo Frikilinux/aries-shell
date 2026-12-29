@@ -1,4 +1,6 @@
 module modules.network
 singleton NetworkDevices 1.0 NetworkDevices.qml
+singleton NetworkTraffic 1.0 NetworkTraffic.qml
+TrafficGraph 1.0 TrafficGraph.qml
 Network 1.0 Network.qml
 NetworkPopup 1.0 NetworkPopup.qml
